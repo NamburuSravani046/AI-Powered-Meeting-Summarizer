@@ -4,7 +4,7 @@ import gradio as gr
 import requests
 import json
 
-OLLAMA_SERVER_URL = "http://localhost:11434"  # Replace this with your actual Ollama server URL if different
+OLLAMA_SERVER_URL = os.getenv("OLLAMA_SERVER_URL", "http://localhost:11434")  # Can be overridden via env var
 WHISPER_MODEL_DIR = "./whisper.cpp/models"  # Directory where whisper models are stored
 
 
@@ -15,15 +15,16 @@ def get_available_models() -> list[str]:
     Returns:
         A list of model names available on the Ollama server.
     """
-    response = requests.get(f"{OLLAMA_SERVER_URL}/api/tags")
-    if response.status_code == 200:
-        models = response.json()["models"]
-        llm_model_names = [model["model"] for model in models]  # Extract model names
-        return llm_model_names
-    else:
-        raise Exception(
-            f"Failed to retrieve models from Ollama server: {response.text}"
-        )
+    try:
+        response = requests.get(f"{OLLAMA_SERVER_URL}/api/tags", timeout=3)
+        if response.status_code == 200:
+            models = response.json().get("models", [])
+            llm_model_names = [model.get("model", "") for model in models if model.get("model")]
+            return llm_model_names
+        return []
+    except requests.exceptions.RequestException:
+        # Ollama not reachable
+        return []
 
 
 def get_available_whisper_models() -> list[str]:
@@ -36,6 +37,10 @@ def get_available_whisper_models() -> list[str]:
     """
     # List of acceptable official Whisper models
     valid_models = ["base", "small", "medium", "large", "large-V3"]
+
+    # Return empty if directory missing
+    if not os.path.isdir(WHISPER_MODEL_DIR):
+        return []
 
     # Get the list of model files in the models directory
     model_files = [f for f in os.listdir(WHISPER_MODEL_DIR) if f.endswith(".bin")]
@@ -76,12 +81,18 @@ def summarize_with_model(llm_model_name: str, context: str, text: str) -> str:
     
     Please summarize the transcript."""
 
+    if not llm_model_name:
+        return "No summarization model selected or available. Ensure Ollama is running and a model is pulled."
+
     headers = {"Content-Type": "application/json"}
     data = {"model": llm_model_name, "prompt": prompt}
 
-    response = requests.post(
-        f"{OLLAMA_SERVER_URL}/api/generate", json=data, headers=headers, stream=True
-    )
+    try:
+        response = requests.post(
+            f"{OLLAMA_SERVER_URL}/api/generate", json=data, headers=headers, stream=True, timeout=10
+        )
+    except requests.exceptions.RequestException:
+        return "Failed to reach Ollama server. Start it with 'ollama serve' and pull a model (e.g., 'ollama pull llama3.2')."
 
     if response.status_code == 200:
         full_response = ""
@@ -100,11 +111,9 @@ def summarize_with_model(llm_model_name: str, context: str, text: str) -> str:
             return full_response
         except json.JSONDecodeError:
             print("Error: Response contains invalid JSON data.")
-            return f"Failed to parse the response from the server. Raw response: {response.text}"
+            return "Received malformed streaming data from Ollama. Try again or check the server logs."
     else:
-        raise Exception(
-            f"Failed to summarize with model {llm_model_name}: {response.text}"
-        )
+        return f"Failed to summarize with model '{llm_model_name}': {response.text}"
 
 
 def preprocess_audio_file(audio_file_path: str) -> str:
@@ -151,8 +160,24 @@ def translate_and_summarize(
 
     print("Audio preprocessed:", audio_file_wav)
 
+    # Resolve whisper binary path (Windows may have .exe)
+    whisper_binary = "./whisper.cpp/main.exe" if os.name == "nt" else "./whisper.cpp/main"
+    model_path = os.path.join(WHISPER_MODEL_DIR, f"ggml-{whisper_model_name}.bin") if whisper_model_name else None
+
+    if not whisper_model_name or not model_path or not os.path.isfile(model_path):
+        return (
+            "Whisper model not found. Download a model (e.g., 'small') into './whisper.cpp/models' as 'ggml-small.bin'.",
+            None,
+        )
+
+    if not os.path.isfile(whisper_binary):
+        return (
+            "whisper.cpp binary not found. Build it first (see README) or adjust the path.",
+            None,
+        )
+
     # Call the whisper.cpp binary
-    whisper_command = f'./whisper.cpp/main -m ./whisper.cpp/models/ggml-{whisper_model_name}.bin -f "{audio_file_wav}" > {output_file}'
+    whisper_command = f'{whisper_binary} -m "{model_path}" -f "{audio_file_wav}" > {output_file}'
     subprocess.run(whisper_command, shell=True, check=True)
 
     print("Whisper.cpp executed successfully")
@@ -200,9 +225,7 @@ def gradio_app(
 if __name__ == "__main__":
     # Retrieve available models for Gradio dropdown input
     ollama_models = get_available_models()  # Retrieve models from Ollama server
-    whisper_models = (
-        get_available_whisper_models()
-    )  # Dynamically detect downloaded Whisper models
+    whisper_models = get_available_whisper_models()  # Dynamically detect downloaded Whisper models
 
     # Ensure the first model is selected by default
     iface = gr.Interface(
@@ -214,12 +237,12 @@ if __name__ == "__main__":
                 placeholder="Provide any additional context for the summary",
             ),
             gr.Dropdown(
-                choices=whisper_models,
+                choices=whisper_models if whisper_models else ["No Whisper models found"],
                 label="Select a Whisper model for audio-to-text conversion",
-                value=whisper_models[0],
+                value=whisper_models[0] if whisper_models else None,
             ),
             gr.Dropdown(
-                choices=ollama_models,
+                choices=ollama_models if ollama_models else ["No Ollama models found"],
                 label="Select a model for summarization",
                 value=ollama_models[0] if ollama_models else None,
             ),
